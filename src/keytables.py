@@ -47,7 +47,8 @@ ALL_KEYS = sorted(set(WIN_VK) | set(MAC_KC))
 
 def normalize(name: str) -> str:
     name = name.strip().lower()
-    return {"control": "ctrl", "option": "alt", "win": "cmd", "command": "cmd",
+    return {"control": "ctrl", "option": "alt", "win": "cmd", "windows": "cmd",
+            "super": "cmd", "meta": "cmd", "command": "cmd",
             "return": "enter", "escape": "esc"}.get(name, name)
 
 

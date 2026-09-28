@@ -8,7 +8,7 @@ import time
 from pynput import keyboard
 from pynput.keyboard import Controller, Key, KeyCode
 
-from functions import combo_for
+from functions import combo_for, is_system_action
 from keytables import MAC_KC, MOD_ALIASES, MODIFIERS, WIN_VK, normalize, parse_combo
 
 IS_MAC = sys.platform == "darwin"
@@ -213,6 +213,87 @@ class Engine:
         for k in reversed(keys):
             self.ctrl.release(k)
 
+    def _run_system_action(self, action):
+        if action != "@system_sleep":
+            raise ValueError(f"不明なシステム操作: {action}")
+        if IS_MAC:
+            subprocess.run(["pmset", "sleepnow"], check=True)
+        elif sys.platform == "win32":
+            import ctypes
+            if not ctypes.windll.powrprof.SetSuspendState(False, True, False):
+                raise OSError(ctypes.get_last_error(), "スリープへの移行に失敗しました")
+        else:
+            subprocess.run(["systemctl", "suspend"], check=True)
+
+    def run_function(self, name):
+        action = combo_for(name)
+        if is_system_action(action):
+            self._run_system_action(action)
+        else:
+            self.press_combo(action)
+
+    def switch_app(self, target):
+        """指定したアプリを前面表示し、起動していなければ起動する。"""
+        if sys.platform == "win32":
+            if self._switch_windows_app(target):
+                return
+            subprocess.Popen([target])
+        elif IS_MAC:
+            if target.lower().endswith(".app") or os.path.exists(target):
+                subprocess.Popen(["open", target])
+            else:
+                subprocess.Popen(["open", "-a", target])
+        else:
+            result = subprocess.run(["wmctrl", "-xa", target], check=False)
+            if result.returncode:
+                subprocess.Popen([target])
+
+    @staticmethod
+    def _switch_windows_app(target):
+        """実行ファイルのフルパスまたはファイル名に一致するウィンドウを前面へ出す。"""
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+        wanted_path = os.path.normcase(os.path.abspath(target)) if os.path.dirname(target) else None
+        wanted_name = os.path.basename(target).casefold()
+        found = []
+        query_name = kernel32.QueryFullProcessImageNameW
+        query_name.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                               wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        query_name.restype = wintypes.BOOL
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def visit(hwnd, _):
+            if not user32.IsWindowVisible(hwnd) or user32.GetWindowTextLengthW(hwnd) == 0:
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            process = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not process:
+                return True
+            try:
+                size = wintypes.DWORD(32768)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if query_name(process, 0, buf, ctypes.byref(size)):
+                    actual = os.path.normcase(buf.value)
+                    if ((wanted_path and actual == wanted_path) or
+                            (not wanted_path and os.path.basename(actual).casefold() == wanted_name)):
+                        found.append(hwnd)
+                        return False
+            finally:
+                kernel32.CloseHandle(process)
+            return True
+
+        user32.EnumWindows(visit, 0)
+        if not found:
+            return False
+        hwnd = found[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+        return True
+
     def _do(self, act):
         kind, val = act["type"], str(act.get("value", ""))
         if kind == "text":
@@ -222,12 +303,14 @@ class Engine:
         elif kind in ("key", "combo"):
             self.press_combo(val)
         elif kind == "func":
-            self.press_combo(combo_for(val))
+            self.run_function(val)
         elif kind == "open":
             if IS_MAC:
                 subprocess.Popen(["open", val])
             else:
                 os.startfile(val)
+        elif kind == "app":
+            self.switch_app(val)
         else:
             raise ValueError(f"不明なアクション: {kind}")
         time.sleep(0.01)

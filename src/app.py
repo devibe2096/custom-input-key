@@ -3,7 +3,7 @@ import json
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 import autostart
 import version
@@ -20,7 +20,10 @@ from keytables import ALL_KEYS, MOD_ALIASES, parse_combo
 CONFIG_PATH = Path(__file__).with_name("config.json")
 ICON_PATH = Path(__file__).with_name("app_icon.ico")
 DEFAULT = {
-    "remaps": {"caps_lock": "ctrl_l"},
+    "remaps": {
+        "caps_lock": "ctrl_l",
+        "win+alt+tab": "func:next_tab",
+    },
     "macros": [
         {"hotkey": "ctrl+alt+m", "actions": [
             {"type": "text", "value": "よろしくお願いします。"},
@@ -28,7 +31,8 @@ DEFAULT = {
     ],
 }
 HELP = ("1行に1アクション:\n  text: 入力する文字    key: enter    combo: ctrl+c\n"
-        "  wait: 0.5 (秒)    func: 機能 (下で選んで挿入)    open: ファイル/URL/アプリのパス")
+        "  wait: 0.5 (秒)    func: 機能 (下で選んで挿入)\n"
+        "  app: 切り替えるアプリ    open: ファイル/URL/アプリのパス")
 
 
 def load_config():
@@ -38,7 +42,17 @@ def load_config():
 
 
 def actions_to_text(actions):
-    return "\n".join(f"{a['type']}: {a.get('value', '')}" for a in actions)
+    return "\n".join(
+        f"{a['type']}: {display_combo(a.get('value', '')) if a['type'] in ('key', 'combo') else a.get('value', '')}"
+        for a in actions
+    )
+
+
+def display_combo(combo):
+    """内部名 cmd を、Windows上では一般的な win 表記で表示する。"""
+    if sys.platform != "win32" or not isinstance(combo, str):
+        return combo
+    return "+".join("win" if p.strip().lower() == "cmd" else p for p in combo.split("+"))
 
 
 def text_to_actions(text):
@@ -48,7 +62,7 @@ def text_to_actions(text):
             continue
         kind, sep, val = line.partition(":")
         kind = kind.strip().lower()
-        if not sep or kind not in ("text", "key", "combo", "wait", "func", "open"):
+        if not sep or kind not in ("text", "key", "combo", "wait", "func", "open", "app"):
             raise ValueError(f"{n}行目の形式が不正です: {line}")
         val = val[1:] if val.startswith(" ") else val
         if kind in ("key", "combo"):
@@ -59,6 +73,43 @@ def text_to_actions(text):
             raise ValueError(f"{n}行目: 不明な機能 {val}")
         acts.append({"type": kind, "value": val})
     return acts
+
+
+def validate_config(data):
+    """読み込んだ設定データの形式とキー／アクションを検証する。"""
+    if not isinstance(data, dict):
+        raise ValueError("設定データのルートはオブジェクトである必要があります")
+    remaps = data.get("remaps", {})
+    macros = data.get("macros", [])
+    if not isinstance(remaps, dict) or not isinstance(macros, list):
+        raise ValueError("remaps はオブジェクト、macros は配列である必要があります")
+    for src, dst in remaps.items():
+        if not isinstance(src, str) or not isinstance(dst, str):
+            raise ValueError("キー変更のキーと値は文字列である必要があります")
+        parse_combo(src)
+        if dst.startswith("func:"):
+            if dst[5:] not in FUNCTIONS:
+                raise ValueError(f"不明な機能: {dst[5:]}")
+        else:
+            parse_combo(dst)
+    for index, macro in enumerate(macros, 1):
+        if not isinstance(macro, dict) or not isinstance(macro.get("actions"), list):
+            raise ValueError(f"マクロ {index} の形式が不正です")
+        parse_combo(str(macro.get("hotkey", "")))
+        for action in macro["actions"]:
+            if not isinstance(action, dict) or "type" not in action:
+                raise ValueError(f"マクロ {index} のアクション形式が不正です")
+            kind = str(action["type"]).lower()
+            value = str(action.get("value", ""))
+            if kind not in ("text", "key", "combo", "wait", "func", "open", "app"):
+                raise ValueError(f"マクロ {index}: 不明なアクション {kind}")
+            if kind in ("key", "combo"):
+                parse_combo(value)
+            elif kind == "wait":
+                float(value)
+            elif kind == "func" and value.strip() not in FUNCTIONS:
+                raise ValueError(f"マクロ {index}: 不明な機能 {value}")
+    return {"remaps": remaps, "macros": macros}
 
 
 def key_name(key):
@@ -107,7 +158,7 @@ def keys_to_hotkey(keys):
     *pre, last = keys
     mods = [MOD_ALIASES[k] for k in pre if k in MOD_ALIASES]
     others = [k for k in pre if k not in MOD_ALIASES]
-    return "+".join(dict.fromkeys(mods + others + [MOD_ALIASES.get(last, last)]))
+    return display_combo("+".join(dict.fromkeys(mods + others + [MOD_ALIASES.get(last, last)])))
 
 
 class Table(ttk.Frame):
@@ -219,6 +270,12 @@ class App(tk.Tk):
         self.run_btn.pack(side="left")
         self._show_switch(False)
         ttk.Button(top, text="保存して反映", command=self.save).pack(side="left", padx=6)
+        data_button = ttk.Menubutton(top, text="設定データ")
+        data_menu = tk.Menu(data_button, tearoff=False)
+        data_menu.add_command(label="ファイルへ書き出す", command=self.export_config)
+        data_menu.add_command(label="ファイルから読み込む", command=self.import_config)
+        data_button.configure(menu=data_menu)
+        data_button.pack(side="left")
         self.autostart_var = tk.BooleanVar(value=autostart.is_enabled())
         ttk.Checkbutton(top, text="PC起動時に自動起動", variable=self.autostart_var,
                         command=self.toggle_autostart).pack(side="right")
@@ -244,7 +301,7 @@ class App(tk.Tk):
         self.remap_tree = Table(f, ["押したキー", "→ 置き換え後"])
         self.remap_tree.pack(fill="both", expand=True)
         for s, d in self.config_data.get("remaps", {}).items():
-            self.remap_tree.insert((s, CHOICE_OF.get(d, d)))
+            self.remap_tree.insert((display_combo(s), CHOICE_OF.get(d, display_combo(d))))
         row = ttk.Frame(f)
         row.pack(fill="x", pady=6)
         self.src_var, self.dst_var = tk.StringVar(), tk.StringVar()
@@ -326,6 +383,7 @@ class App(tk.Tk):
         ttk.Button(ins, text="機能を挿入", command=self.insert_func).pack(side="left", padx=4)
         ttk.Button(ins, text="⌨ キーを挿入", command=lambda: self.capture_combo(
             lambda c: self._insert_line(f"combo: {c}"))).pack(side="left")
+        ttk.Button(ins, text="アプリを選択", command=self.insert_app).pack(side="left", padx=4)
         ttk.Button(right, text="このマクロを確定", command=self.commit_macro).pack(anchor="e", pady=4)
 
         self.macros = list(self.config_data.get("macros", []))
@@ -335,7 +393,7 @@ class App(tk.Tk):
     def refresh_macros(self):
         self.macro_list.delete(0, "end")
         for m in self.macros:
-            self.macro_list.insert("end", m["hotkey"])
+            self.macro_list.insert("end", display_combo(m["hotkey"]))
 
     def show_macro(self, _=None):
         sel = self.macro_list.curselection()
@@ -343,7 +401,7 @@ class App(tk.Tk):
             return
         m = self.macros[sel[0]]
         self.hotkey_entry.delete(0, "end")
-        self.hotkey_entry.insert(0, m["hotkey"])
+        self.hotkey_entry.insert(0, display_combo(m["hotkey"]))
         self.actions_text.delete("1.0", "end")
         self.actions_text.insert("1.0", actions_to_text(m["actions"]))
 
@@ -411,6 +469,15 @@ class App(tk.Tk):
         if choice:
             self._insert_line(f"func: {CHOICES[choice][5:]}")
 
+    def insert_app(self):
+        path = filedialog.askopenfilename(
+            parent=self,
+            title="切り替えるアプリを選択",
+            filetypes=[("アプリケーション", "*.exe"), ("すべてのファイル", "*.*")],
+        )
+        if path:
+            self._insert_line(f"app: {path}")
+
     def capture_hotkey(self):
         def apply(keys):
             self.hotkey_entry.delete(0, "end")
@@ -418,7 +485,7 @@ class App(tk.Tk):
         self._capture(apply)
 
     # ---------- 共通 ----------
-    def save(self):
+    def _config_from_ui(self):
         remaps = {}
         for n, (src, dst) in enumerate(self.remap_tree.values(), 1):
             src, dst = str(src).strip(), CHOICES.get(str(dst), str(dst).strip())
@@ -429,16 +496,71 @@ class App(tk.Tk):
                 if not dst.startswith("func:"):
                     parse_combo(dst)
             except ValueError as e:
-                messagebox.showerror("エラー", f"キー変更 {n}行目: {e}")
-                return
+                raise ValueError(f"キー変更 {n}行目: {e}") from e
             if src in remaps:
-                messagebox.showerror("エラー", f"キー変更 {n}行目: {src} が重複しています")
-                return
+                raise ValueError(f"キー変更 {n}行目: {src} が重複しています")
             remaps[src] = dst
-        self.config_data = {"remaps": remaps, "macros": self.macros}
+        return validate_config({"remaps": remaps, "macros": self.macros})
+
+    def save(self):
+        try:
+            self.config_data = self._config_from_ui()
+        except ValueError as e:
+            messagebox.showerror("エラー", str(e))
+            return
         CONFIG_PATH.write_text(json.dumps(self.config_data, ensure_ascii=False, indent=2), encoding="utf-8")
         self.engine.load(self.config_data)
         self.log("保存・反映しました")
+
+    def export_config(self):
+        try:
+            data = self._config_from_ui()
+        except ValueError as e:
+            messagebox.showerror("書き出しエラー", str(e))
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="設定データを書き出す", defaultextension=".json",
+            filetypes=[("JSON設定ファイル", "*.json"), ("すべてのファイル", "*.*")],
+            initialfile="custom-input-key-settings.json",
+        )
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as e:
+            messagebox.showerror("書き出しエラー", str(e))
+            return
+        self.log(f"設定データを書き出しました: {path}")
+
+    def import_config(self):
+        path = filedialog.askopenfilename(
+            parent=self, title="設定データを読み込む",
+            filetypes=[("JSON設定ファイル", "*.json"), ("すべてのファイル", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            data = validate_config(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
+            messagebox.showerror("読み込みエラー", f"設定ファイルを読み込めませんでした。\n\n{e}")
+            return
+        if not messagebox.askyesno("設定データの読み込み", "現在の設定を読み込んだ内容で置き換えますか？"):
+            return
+        while self.remap_tree.rows:
+            self.remap_tree.delete(len(self.remap_tree.rows) - 1)
+        for src, dst in data["remaps"].items():
+            self.remap_tree.insert((display_combo(src), CHOICE_OF.get(dst, display_combo(dst))))
+        self._loading = True
+        self.src_var.set("")
+        self.dst_var.set("")
+        self._loading = False
+        self.macros = list(data["macros"])
+        self.refresh_macros()
+        self.new_macro()
+        self.config_data = data
+        CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.engine.load(data)
+        self.log(f"設定データを読み込み、反映しました: {path}")
 
     def toggle_autostart(self):
         on = self.autostart_var.get()

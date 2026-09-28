@@ -16,11 +16,16 @@ FUNCTIONS = {
     "save": ("保存", "ctrl+s", "cmd+s"),
     "find": ("検索", "ctrl+f", "cmd+f"),
     "new_tab": ("新しいタブ", "ctrl+t", "cmd+t"),
+    "next_tab": ("次のタブへ切り替え", "ctrl+tab", "ctrl+tab"),
+    "previous_tab": ("前のタブへ切り替え", "ctrl+shift+tab", "ctrl+shift+tab"),
     "close_tab": ("タブを閉じる", "ctrl+w", "cmd+w"),
     "close_window": ("ウィンドウを閉じる", "alt+f4", "cmd+q"),
-    "switch_window": ("ウィンドウ切り替え", "alt+tab", "cmd+tab"),
+    "switch_window": ("次のアプリへ切り替え", "alt+tab", "cmd+tab"),
+    "previous_window": ("前のアプリへ切り替え", "alt+shift+tab", "cmd+shift+tab"),
+    "task_view": ("起動中のアプリ一覧", "cmd+tab", "ctrl+up"),
     "show_desktop": ("デスクトップ表示", "cmd+d", None),
     "lock_screen": ("画面ロック", "cmd+l", "ctrl+cmd+q"),
+    "sleep": ("スリープ", "@system_sleep", "@system_sleep"),
     "task_manager": ("タスクマネージャー / 強制終了", "ctrl+shift+esc", "cmd+alt+esc"),
     "volume_up": ("音量を上げる", "@media_volume_up", "@media_volume_up"),
     "volume_down": ("音量を下げる", "@media_volume_down", "@media_volume_down"),
@@ -38,6 +43,11 @@ def combo_for(name):
     if combo is None:
         raise ValueError(f"このOSでは未対応の機能: {FUNCTIONS[name][0]}")
     return combo
+
+
+def is_system_action(combo):
+    """キー入力ではなくOS操作として実行する機能か。"""
+    return combo == "@system_sleep"
 
 
 def label(name):
