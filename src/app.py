@@ -3,7 +3,7 @@ import json
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 
 import autostart
 import version
@@ -32,7 +32,7 @@ DEFAULT = {
 }
 HELP = ("1行に1アクション:\n  text: 入力する文字    key: enter    combo: ctrl+c\n"
         "  wait: 0.5 (秒)    func: 機能 (下で選んで挿入)\n"
-        "  app: 切り替えるアプリ    open: ファイル/URL/アプリのパス")
+        "  app: 呼び出すアプリ    terminal: ターミナルで実行するコマンド")
 
 
 def load_config():
@@ -62,7 +62,7 @@ def text_to_actions(text):
             continue
         kind, sep, val = line.partition(":")
         kind = kind.strip().lower()
-        if not sep or kind not in ("text", "key", "combo", "wait", "func", "open", "app"):
+        if not sep or kind not in ("text", "key", "combo", "wait", "func", "open", "app", "terminal"):
             raise ValueError(f"{n}行目の形式が不正です: {line}")
         val = val[1:] if val.startswith(" ") else val
         if kind in ("key", "combo"):
@@ -101,7 +101,7 @@ def validate_config(data):
                 raise ValueError(f"マクロ {index} のアクション形式が不正です")
             kind = str(action["type"]).lower()
             value = str(action.get("value", ""))
-            if kind not in ("text", "key", "combo", "wait", "func", "open", "app"):
+            if kind not in ("text", "key", "combo", "wait", "func", "open", "app", "terminal"):
                 raise ValueError(f"マクロ {index}: 不明なアクション {kind}")
             if kind in ("key", "combo"):
                 parse_combo(value)
@@ -381,9 +381,12 @@ class App(tk.Tk):
         self.func_cb = ttk.Combobox(ins, values=list(CHOICES), state="readonly", width=28)
         self.func_cb.pack(side="left")
         ttk.Button(ins, text="機能を挿入", command=self.insert_func).pack(side="left", padx=4)
-        ttk.Button(ins, text="⌨ キーを挿入", command=lambda: self.capture_combo(
+        ins_tools = ttk.Frame(right)
+        ins_tools.pack(fill="x", pady=(4, 0))
+        ttk.Button(ins_tools, text="⌨ キーを挿入", command=lambda: self.capture_combo(
             lambda c: self._insert_line(f"combo: {c}"))).pack(side="left")
-        ttk.Button(ins, text="アプリを選択", command=self.insert_app).pack(side="left", padx=4)
+        ttk.Button(ins_tools, text="アプリを選択", command=self.insert_app).pack(side="left", padx=4)
+        ttk.Button(ins_tools, text="ターミナル", command=self.insert_terminal).pack(side="left")
         ttk.Button(right, text="このマクロを確定", command=self.commit_macro).pack(anchor="e", pady=4)
 
         self.macros = list(self.config_data.get("macros", []))
@@ -477,6 +480,14 @@ class App(tk.Tk):
         )
         if path:
             self._insert_line(f"app: {path}")
+
+    def insert_terminal(self):
+        command = simpledialog.askstring(
+            "ターミナル", "実行するコマンドを入力してください。\n空欄ならターミナルだけを開きます。",
+            parent=self,
+        )
+        if command is not None:
+            self._insert_line(f"terminal: {command}")
 
     def capture_hotkey(self):
         def apply(keys):

@@ -26,6 +26,7 @@ FUNCTIONS = {
     "show_desktop": ("デスクトップ表示", "cmd+d", None),
     "lock_screen": ("画面ロック", "cmd+l", "ctrl+cmd+q"),
     "sleep": ("スリープ", "@system_sleep", "@system_sleep"),
+    "terminal": ("ターミナルを開く", "@system_terminal", "@system_terminal"),
     "task_manager": ("タスクマネージャー / 強制終了", "ctrl+shift+esc", "cmd+alt+esc"),
     "volume_up": ("音量を上げる", "@media_volume_up", "@media_volume_up"),
     "volume_down": ("音量を下げる", "@media_volume_down", "@media_volume_down"),
@@ -47,7 +48,7 @@ def combo_for(name):
 
 def is_system_action(combo):
     """キー入力ではなくOS操作として実行する機能か。"""
-    return combo == "@system_sleep"
+    return combo in {"@system_sleep", "@system_terminal"}
 
 
 def label(name):

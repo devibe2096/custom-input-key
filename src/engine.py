@@ -1,5 +1,6 @@
 """キーフック本体。キーの置き換え(リマップ)とマクロ実行を行う。"""
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -214,16 +215,19 @@ class Engine:
             self.ctrl.release(k)
 
     def _run_system_action(self, action):
-        if action != "@system_sleep":
-            raise ValueError(f"不明なシステム操作: {action}")
-        if IS_MAC:
-            subprocess.run(["pmset", "sleepnow"], check=True)
-        elif sys.platform == "win32":
-            import ctypes
-            if not ctypes.windll.powrprof.SetSuspendState(False, True, False):
-                raise OSError(ctypes.get_last_error(), "スリープへの移行に失敗しました")
+        if action == "@system_terminal":
+            self.open_terminal()
+        elif action == "@system_sleep":
+            if IS_MAC:
+                subprocess.run(["pmset", "sleepnow"], check=True)
+            elif sys.platform == "win32":
+                import ctypes
+                if not ctypes.windll.powrprof.SetSuspendState(False, True, False):
+                    raise OSError(ctypes.get_last_error(), "スリープへの移行に失敗しました")
+            else:
+                subprocess.run(["systemctl", "suspend"], check=True)
         else:
-            subprocess.run(["systemctl", "suspend"], check=True)
+            raise ValueError(f"不明なシステム操作: {action}")
 
     def run_function(self, name):
         action = combo_for(name)
@@ -247,6 +251,42 @@ class Engine:
             result = subprocess.run(["wmctrl", "-xa", target], check=False)
             if result.returncode:
                 subprocess.Popen([target])
+
+    def open_terminal(self, command=""):
+        """新しいターミナルを開き、指定があればコマンドを実行する。"""
+        if sys.platform == "win32":
+            terminal = shutil.which("wt.exe")
+            shell = shutil.which("pwsh.exe") or shutil.which("powershell.exe") or "powershell.exe"
+            if terminal:
+                args = [terminal]
+                if command:
+                    args += [shell, "-NoExit", "-Command", command]
+            else:
+                args = [shell]
+                if command:
+                    args += ["-NoExit", "-Command", command]
+            subprocess.Popen(args)
+        elif IS_MAC:
+            if command:
+                escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+                subprocess.Popen([
+                    "osascript", "-e", "tell application \"Terminal\"",
+                    "-e", f'do script "{escaped}"', "-e", "activate", "-e", "end tell",
+                ])
+            else:
+                subprocess.Popen(["open", "-a", "Terminal"])
+        else:
+            terminal = next((p for name in ("x-terminal-emulator", "gnome-terminal", "konsole", "xterm")
+                             if (p := shutil.which(name))), None)
+            if not terminal:
+                raise FileNotFoundError("利用できるターミナルが見つかりません")
+            args = [terminal]
+            if command:
+                if os.path.basename(terminal) == "gnome-terminal":
+                    args += ["--", "sh", "-lc", f"{command}; exec sh"]
+                else:
+                    args += ["-e", "sh", "-lc", f"{command}; exec sh"]
+            subprocess.Popen(args)
 
     @staticmethod
     def _switch_windows_app(target):
@@ -311,6 +351,8 @@ class Engine:
                 os.startfile(val)
         elif kind == "app":
             self.switch_app(val)
+        elif kind == "terminal":
+            self.open_terminal(val)
         else:
             raise ValueError(f"不明なアクション: {kind}")
         time.sleep(0.01)
