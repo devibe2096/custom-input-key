@@ -13,6 +13,7 @@ from functions import combo_for, is_system_action
 from keytables import MAC_KC, MOD_ALIASES, MODIFIERS, WIN_VK, normalize, parse_combo
 
 IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
 CODES = MAC_KC if IS_MAC else WIN_VK
 NAMES = {v: k for k, v in CODES.items()}
 
@@ -47,6 +48,13 @@ def output_action(dst):
     return {"type": "combo", "value": dst}
 
 
+# 前置キー(space+s の space 等)を「押しながら」と見なす最短の押下時間。
+# これより早く次のキーを押したら、速いタイピングの重なりとして通常入力にする。
+PREFIX_HOLD = 0.2
+# 前置キーのキーリピートがこの秒数届かなければ、離されたのを取りこぼしたと見なす。
+PREFIX_STALE = 1.5
+
+
 class Engine:
     def __init__(self, config, log=print):
         self.log = log
@@ -56,7 +64,8 @@ class Engine:
         self.held_raw = set()      # 押下中の修飾キー(左右区別: ctrl_l等)
         self.busy = False
         self.swallow_up = set()    # 発動で握りつぶしたキー(離した時も握りつぶす)
-        self.held_prefix = {}      # 押下中の前置キー(修飾キー以外) -> 使用済みか
+        self.held_prefix = {}      # 押下中の前置キー -> {"t": 押した時刻, "last": 最後に届いた時刻, "used": 使用済みか}
+        self.now = time.monotonic
         self.pass_mac = {}         # macOS: 自分で送り直すキーを素通しする回数
         self.load(config)
 
@@ -104,39 +113,58 @@ class Engine:
         self.held = {MOD_ALIASES[n] for n in self.held_raw}
         return True
 
+    def _sync_state(self, now):
+        """取りこぼした「離した」イベントで状態が残り続けないよう補正する"""
+        for c, st in list(self.held_prefix.items()):
+            if now - st["last"] > PREFIX_STALE:
+                del self.held_prefix[c]
+        if IS_WIN:
+            import ctypes
+            for n in list(self.held_raw):
+                if not ctypes.windll.user32.GetAsyncKeyState(CODES[n]) & 0x8000:
+                    self._set_mod(n, False)
+
     def _handle(self, code, down):
         """戻り値: 'pass' / 'suppress' / ('remap', 新コード)"""
         name = NAMES.get(code)
         mod = self._set_mod(name, down)
+        now = self.now()
 
-        if not down and code in self.swallow_up:
+        if down:
+            self.swallow_up.discard(code)  # 押し直されたら前回の握りつぶし予約は無効
+        elif code in self.swallow_up:
             self.swallow_up.discard(code)
             return "suppress"
 
         # 前置キー: 押下中は握りつぶし、単独で離されたら本来のキーとして送る
         if code in self.prefix_keys:
             if down:
-                self.held_prefix.setdefault(code, False)
+                st = self.held_prefix.setdefault(code, {"t": now, "last": now, "used": False})
+                st["last"] = now  # キーリピートで更新される
                 return "suppress"
             if code in self.held_prefix:
-                if not self.held_prefix.pop(code):
+                if not self.held_prefix.pop(code)["used"]:
                     self._tap_code(code)
                 return "suppress"
 
         if down and name and not mod:
-            held = self.held | {NAMES[c] for c in self.held_prefix}
+            self._sync_state(now)
+            # 押してすぐ次のキーが来た前置キーは「押しながら」ではなく速いタイピング
+            holding = {c for c, st in self.held_prefix.items()
+                       if st["used"] or now - st["t"] >= PREFIX_HOLD}
+            held = self.held | {NAMES[c] for c in holding}
             macro = self.macros.get((frozenset(held), name))
             if macro:
                 for c in self.held_prefix:
-                    self.held_prefix[c] = True
+                    self.held_prefix[c]["used"] = True
                 self.swallow_up.add(code)
                 threading.Thread(target=self._run_macro, args=(macro,), daemon=True).start()
                 return "suppress"
             # マクロに無い組み合わせ → 前置キーを先に通常入力として送る(タイピング中の取りこぼし防止)
-            for c, used in list(self.held_prefix.items()):
-                if not used:
+            for c, st in list(self.held_prefix.items()):
+                if not st["used"]:
                     self._tap_code(c)
-                    self.held_prefix[c] = True
+                    st["used"] = True
 
         if code in self.remaps:
             return ("remap", self.remaps[code])
