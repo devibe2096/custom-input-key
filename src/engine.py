@@ -66,6 +66,7 @@ class Engine:
         self.swallow_up = set()    # 発動で握りつぶしたキー(離した時も握りつぶす)
         self.held_prefix = {}      # 押下中の前置キー -> {"t": 押した時刻, "last": 最後に届いた時刻, "used": 使用済みか}
         self.now = time.monotonic
+        self.pending = None        # 判定待ちの (キー, マクロ): 先に離された方で発火/通常入力を決める
         self.pass_mac = {}         # macOS: 自分で送り直すキーを素通しする回数
         self.load(config)
 
@@ -104,6 +105,7 @@ class Engine:
             self.held.clear()
             self.held_raw.clear()
             self.held_prefix.clear()
+            self.pending = None
 
     # ---------- 共通処理 ----------
     def _set_mod(self, name, down):
@@ -130,6 +132,20 @@ class Engine:
         mod = self._set_mod(name, down)
         now = self.now()
 
+        # 判定待ち: 「前置キーを押しながら」か「速いタイピングの重なり」かを、先に離された方で決める
+        if self.pending:
+            pcode, macro = self.pending
+            if code == pcode:
+                if down:
+                    return "suppress"  # キーリピート
+                self.pending = None    # 前置キーより先に離された → 押しながら操作
+                self._fire(macro)
+                return "suppress"
+            if not (code in self.held_prefix and not down) and not (down and mod):
+                self._flush_pending()  # 別のキーが来た → タイピングとして確定
+            elif code in self.held_prefix:
+                self._flush_pending()  # 前置キーが先に離された → タイピングとして確定
+
         if down:
             self.swallow_up.discard(code)  # 押し直されたら前回の握りつぶし予約は無効
         elif code in self.swallow_up:
@@ -154,11 +170,16 @@ class Engine:
                        if st["used"] or now - st["t"] >= PREFIX_HOLD}
             held = self.held | {NAMES[c] for c in holding}
             macro = self.macros.get((frozenset(held), name))
+            if not macro and len(holding) < len(self.held_prefix):
+                # 押したばかりの前置キーも含めれば一致する → どちらが先に離されるかで判定
+                full = self.held | {NAMES[c] for c in self.held_prefix}
+                quick = self.macros.get((frozenset(full), name))
+                if quick:
+                    self.pending = (code, quick)
+                    return "suppress"
             if macro:
-                for c in self.held_prefix:
-                    self.held_prefix[c]["used"] = True
                 self.swallow_up.add(code)
-                threading.Thread(target=self._run_macro, args=(macro,), daemon=True).start()
+                self._fire(macro)
                 return "suppress"
             # マクロに無い組み合わせ → 前置キーを先に通常入力として送る(タイピング中の取りこぼし防止)
             for c, st in list(self.held_prefix.items()):
@@ -169,6 +190,23 @@ class Engine:
         if code in self.remaps:
             return ("remap", self.remaps[code])
         return "pass"
+
+    def _fire(self, macro):
+        for st in self.held_prefix.values():
+            st["used"] = True
+        threading.Thread(target=self._run_macro, args=(macro,), daemon=True).start()
+
+    def _flush_pending(self):
+        """判定待ちをタイピングとして確定: 前置キー → 待たせたキー(押下) の順に送る"""
+        pcode, _ = self.pending
+        self.pending = None
+        for c, st in list(self.held_prefix.items()):
+            if not st["used"]:
+                self._tap_code(c)
+                st["used"] = True
+        if IS_MAC:
+            self.pass_mac[pcode] = self.pass_mac.get(pcode, 0) + 1
+        self.ctrl.press(KeyCode.from_vk(pcode))  # 離すのは実際のキーの離しがそのまま届く
 
     def _tap_code(self, code):
         if IS_MAC:
