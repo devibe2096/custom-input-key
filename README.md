@@ -73,3 +73,9 @@ python src/app.py
 
 - Python 3（3.12 で動作確認）
 - 使っているライブラリ: pynput、pystray、Pillow
+
+## テスト
+キーフックの判定ロジックは、実際のキー送信なしで確認できます。
+```
+python -m unittest discover -s tests
+```

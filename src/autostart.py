@@ -21,8 +21,8 @@ if sys.platform == "win32":
     def is_enabled():
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-                winreg.QueryValueEx(k, NAME)
-                return True
+                # フォルダを移動した後の古い登録は、無効として扱う(チェックし直せば登録し直せる)
+                return winreg.QueryValueEx(k, NAME)[0] == _command()
         except FileNotFoundError:
             return False
 

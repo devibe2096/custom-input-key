@@ -1,3 +1,6 @@
 __pycache__/
 config.json
 *.lnk
+config.*.json
+config.json.tmp
+crash.log

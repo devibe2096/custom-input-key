@@ -53,6 +53,9 @@ def output_action(dst):
 PREFIX_HOLD = 0.2
 # 前置キーのキーリピートがこの秒数届かなければ、離されたのを取りこぼしたと見なす。
 PREFIX_STALE = 1.5
+# 前置キーを押したまま別のキーを押すと、前置キーのキーリピートは止まる(OSの仕様)。
+# その後は届かないのが普通なので、取りこぼしの判定はこの秒数まで待つ。
+PREFIX_STALE_COMBO = 10.0
 
 
 class Engine:
@@ -68,26 +71,46 @@ class Engine:
         self.now = time.monotonic
         self.pending = None        # 判定待ちの (キー, マクロ): 先に離された方で発火/通常入力を決める
         self.pass_mac = {}         # macOS: 自分で送り直すキーを素通しする回数
+        self.remap_down = {}       # Windows: 置き換えて押下中のキー(元コード -> 送ったコード)
+        self.char_names = {}       # Windows: 表に無いキーの名前(現在の配列での文字)
+        self.macro_lock = threading.Lock()  # マクロの出力が混ざらないよう1つずつ実行
         self.load(config)
 
     # ---------- 設定 ----------
     def load(self, config):
-        self.remaps, self.macros = {}, {}
-        for src, dst in config.get("remaps", {}).items():
+        # 組み立ててから差し替える(フックのスレッドが作りかけの表を見ないように)
+        remaps, macros = {}, {}
+
+        def add_macro(hotkey, macro):
+            mods, key = parse_combo(hotkey)
+            if key in MODIFIERS or key in MOD_ALIASES:
+                self.log(f"[警告] {hotkey}: 修飾キーだけでは発動できません")
+            elif key not in CODES and len(key) != 1:
+                self.log(f"[警告] {hotkey}: このOSでは {key} を検出できません")
+            for m in mods:
+                if m not in MODIFIERS and m not in CODES:
+                    self.log(f"[警告] {hotkey}: {m} は「押しながら」のキーに使えません")
+            macros[(mods, key)] = macro
+
+        for src, dst in (config.get("remaps") or {}).items():
             try:
-                if "+" not in src and src in CODES and dst in CODES:
-                    self.remaps[CODES[src]] = CODES[dst]  # 単キー→単キーは押しっぱなしも効く置き換え
+                s, d = normalize(src), normalize(dst)
+                if s in CODES and d in CODES:
+                    remaps[CODES[s]] = CODES[d]  # 単キー→単キーは押しっぱなしも効く置き換え
                 else:
-                    self.macros[parse_combo(src)] = {"hotkey": src, "actions": [output_action(dst)]}
-            except ValueError as e:
+                    if not dst.startswith("func:"):
+                        parse_combo(dst)  # 置き換え先が不明なキーなら、ここで警告にする
+                    add_macro(src, {"hotkey": src, "actions": [output_action(dst)]})
+            except (ValueError, AttributeError, TypeError) as e:
                 self.log(f"[警告] キー変更 {src}: {e}")
-        for m in config.get("macros", []):
+        for m in config.get("macros") or []:
             try:
-                self.macros[parse_combo(m["hotkey"])] = m
-            except ValueError as e:
-                self.log(f"[警告] {m.get('hotkey')}: {e}")
+                add_macro(m["hotkey"], m)
+            except (ValueError, KeyError, AttributeError, TypeError) as e:
+                self.log(f"[警告] マクロを読み込めません: {e}")
+        self.remaps, self.macros = remaps, macros
         # 'space+j' の space のような、修飾キー以外の前置キー
-        self.prefix_keys = {CODES[k] for mods, _ in self.macros for k in mods
+        self.prefix_keys = {CODES[k] for mods, _ in macros for k in mods
                             if k not in MODIFIERS and k in CODES}
 
     # ---------- 開始/停止 ----------
@@ -105,7 +128,16 @@ class Engine:
             self.held.clear()
             self.held_raw.clear()
             self.held_prefix.clear()
+            self.swallow_up.clear()
+            self.pass_mac.clear()
             self.pending = None
+            # 置き換えて押したままのキーが残らないよう離す
+            for target in list(self.remap_down.values()):
+                try:
+                    self.ctrl.release(KeyCode.from_vk(target))
+                except Exception:
+                    pass
+            self.remap_down.clear()
 
     # ---------- 共通処理 ----------
     def _set_mod(self, name, down):
@@ -118,18 +150,32 @@ class Engine:
     def _sync_state(self, now):
         """取りこぼした「離した」イベントで状態が残り続けないよう補正する"""
         for c, st in list(self.held_prefix.items()):
-            if now - st["last"] > PREFIX_STALE:
+            if now - st["last"] > (PREFIX_STALE if st["solo"] else PREFIX_STALE_COMBO):
                 del self.held_prefix[c]
-        if IS_WIN:
+        # マクロ実行中は修飾キーを自分で一時的に離しているので、その間は補正しない
+        if IS_WIN and not self.busy:
             import ctypes
             for n in list(self.held_raw):
                 if not ctypes.windll.user32.GetAsyncKeyState(CODES[n]) & 0x8000:
                     self._set_mod(n, False)
 
+    def _name(self, code):
+        """キーコード -> キー名。表に無いキー(記号など)は現在の配列での文字を名前にする。"""
+        name = NAMES.get(code)
+        if name is None and IS_WIN:
+            name = self.char_names.get(code)
+            if name is None:
+                import ctypes
+                ch = ctypes.windll.user32.MapVirtualKeyW(code, 2)  # MAPVK_VK_TO_CHAR
+                name = chr(ch).lower() if 32 < ch < 0x8000 else ""  # 最上位ビット = デッドキー
+                self.char_names[code] = name
+        return name or None
+
     def _handle(self, code, down):
         """戻り値: 'pass' / 'suppress' / ('remap', 新コード)"""
-        name = NAMES.get(code)
-        mod = self._set_mod(name, down)
+        name = self._name(code)
+        # 修飾キーの状態は、置き換え後のキーで数える(caps_lock → ctrl_l なら ctrl を押している扱い)
+        mod = self._set_mod(NAMES.get(self.remaps.get(code, code)), down)
         now = self.now()
 
         # 判定待ち: 「前置キーを押しながら」か「速いタイピングの重なり」かを、先に離された方で決める
@@ -141,10 +187,11 @@ class Engine:
                 self.pending = None    # 前置キーより先に離された → 押しながら操作
                 self._fire(macro)
                 return "suppress"
-            if not (code in self.held_prefix and not down) and not (down and mod):
-                self._flush_pending()  # 別のキーが来た → タイピングとして確定
-            elif code in self.held_prefix:
+            if code in self.held_prefix and not down:
                 self._flush_pending()  # 前置キーが先に離された → タイピングとして確定
+            elif down and not mod:
+                self._flush_pending()  # 別のキーが押された → タイピングとして確定
+            # それ以外(修飾キー、先に打っていた別のキーの離し)では判定を続ける
 
         if down:
             self.swallow_up.discard(code)  # 押し直されたら前回の握りつぶし予約は無効
@@ -155,7 +202,8 @@ class Engine:
         # 前置キー: 押下中は握りつぶし、単独で離されたら本来のキーとして送る
         if code in self.prefix_keys:
             if down:
-                st = self.held_prefix.setdefault(code, {"t": now, "last": now, "used": False})
+                st = self.held_prefix.setdefault(
+                    code, {"t": now, "last": now, "used": False, "typed": False, "solo": True})
                 st["last"] = now  # キーリピートで更新される
                 return "suppress"
             if code in self.held_prefix:
@@ -163,16 +211,20 @@ class Engine:
                     self._tap_code(code)
                 return "suppress"
 
-        if down and name and not mod:
+        if down and not mod:  # 名前の無いキーでも、前置キーの送り出し(入力順の維持)は必要
             self._sync_state(now)
+            for st in self.held_prefix.values():
+                st["solo"] = False  # 別のキーが押されたので、以後キーリピートは届かない
+            # すでに通常入力として送った前置キーは「押しながら」に使わない
+            live = {c: st for c, st in self.held_prefix.items() if not st["typed"]}
             # 押してすぐ次のキーが来た前置キーは「押しながら」ではなく速いタイピング
-            holding = {c for c, st in self.held_prefix.items()
+            holding = {c for c, st in live.items()
                        if st["used"] or now - st["t"] >= PREFIX_HOLD}
             held = self.held | {NAMES[c] for c in holding}
             macro = self.macros.get((frozenset(held), name))
-            if not macro and len(holding) < len(self.held_prefix):
+            if not macro and len(holding) < len(live):
                 # 押したばかりの前置キーも含めれば一致する → どちらが先に離されるかで判定
-                full = self.held | {NAMES[c] for c in self.held_prefix}
+                full = self.held | {NAMES[c] for c in live}
                 quick = self.macros.get((frozenset(full), name))
                 if quick:
                     self.pending = (code, quick)
@@ -182,10 +234,7 @@ class Engine:
                 self._fire(macro)
                 return "suppress"
             # マクロに無い組み合わせ → 前置キーを先に通常入力として送る(タイピング中の取りこぼし防止)
-            for c, st in list(self.held_prefix.items()):
-                if not st["used"]:
-                    self._tap_code(c)
-                    st["used"] = True
+            self._type_prefixes()
 
         if code in self.remaps:
             return ("remap", self.remaps[code])
@@ -200,13 +249,17 @@ class Engine:
         """判定待ちをタイピングとして確定: 前置キー → 待たせたキー(押下) の順に送る"""
         pcode, _ = self.pending
         self.pending = None
-        for c, st in list(self.held_prefix.items()):
-            if not st["used"]:
-                self._tap_code(c)
-                st["used"] = True
+        self._type_prefixes()
         if IS_MAC:
             self.pass_mac[pcode] = self.pass_mac.get(pcode, 0) + 1
         self.ctrl.press(KeyCode.from_vk(pcode))  # 離すのは実際のキーの離しがそのまま届く
+
+    def _type_prefixes(self):
+        """まだ使っていない前置キーを通常入力として送り、以後は「押しながら」に使わない"""
+        for c, st in list(self.held_prefix.items()):
+            if not st["used"]:
+                self._tap_code(c)
+                st["used"] = st["typed"] = True
 
     def _tap_code(self, code):
         if IS_MAC:
@@ -217,14 +270,28 @@ class Engine:
     def _win_filter(self, msg, data):
         if data.flags & 0x10:  # LLKHF_INJECTED: 自分(や他ソフト)が送ったキーは素通し
             return
-        down = msg in (0x0100, 0x0104)  # WM_KEYDOWN / WM_SYSKEYDOWN
-        r = self._handle(data.vkCode, down)
-        if r == "pass":
+        listener = self.listener
+        if listener is None:
             return
-        self.listener.suppress_event()  # 元のキーを握りつぶす
-        if r != "suppress":
-            k = KeyCode.from_vk(r[1])
-            self.ctrl.press(k) if down else self.ctrl.release(k)
+        down = msg in (0x0100, 0x0104)  # WM_KEYDOWN / WM_SYSKEYDOWN
+        code = data.vkCode
+        try:
+            r = self._handle(code, down)
+            if r == "pass":
+                return
+            if r != "suppress":
+                # suppress_event は例外を投げて戻らないので、置き換え後のキーは先に送る
+                k = KeyCode.from_vk(r[1])
+                if down:
+                    self.remap_down[code] = r[1]
+                    self.ctrl.press(k)
+                else:
+                    self.remap_down.pop(code, None)
+                    self.ctrl.release(k)
+        except Exception as e:  # ここで例外を漏らすとフック全体が止まる
+            self.log(f"[エラー] キー処理: {e}")
+            return
+        listener.suppress_event()  # 元のキーを握りつぶす
 
     # ---------- macOS ----------
     def _mac_filter(self, event_type, event):
@@ -255,30 +322,41 @@ class Engine:
 
     # ---------- マクロ ----------
     def _run_macro(self, macro):
-        self.log(f"実行: {macro['hotkey']}")
-        self.busy = True
-        # 押しっぱなしの修飾キー(例: shift+s の shift)が出力に混ざらないよう一旦離す
-        held = [n for n in self.held_raw if n in CODES]
-        for n in held:
-            self.ctrl.release(KeyCode.from_vk(CODES[n]))
-        try:
-            for act in macro.get("actions", []):
-                self._do(act)
-        except Exception as e:
-            self.log(f"[エラー] {e}")
-        finally:
-            # まだ押されている修飾キーは押し直す(続けて操作できるように)
-            for n in held:
-                if n in self.held_raw:
-                    self.ctrl.press(KeyCode.from_vk(CODES[n]))
-            self.busy = False
+        with self.macro_lock:
+            self.log(f"実行: {macro.get('hotkey', '')}")
+            self.busy = True
+            held = []
+            try:
+                # 押しっぱなしの修飾キー(例: shift+s の shift)が出力に混ざらないよう一旦離す
+                held = [n for n in list(self.held_raw) if n in CODES]
+                if IS_WIN and any(MOD_ALIASES[n] in ("alt", "cmd") for n in held):
+                    # Alt / Win を単独で離すとメニューやスタートが開くので、何もしないキーを挟む
+                    self.ctrl.tap(KeyCode.from_vk(0xE8))
+                for n in held:
+                    self.ctrl.release(KeyCode.from_vk(CODES[n]))
+                for act in macro.get("actions", []):
+                    self._do(act)
+            except Exception as e:
+                self.log(f"[エラー] {e}")
+            finally:
+                try:
+                    # まだ押されている修飾キーは押し直す(続けて操作できるように)
+                    for n in held:
+                        if n in self.held_raw:
+                            self.ctrl.press(KeyCode.from_vk(CODES[n]))
+                finally:
+                    self.busy = False
 
     def press_combo(self, combo):
         keys = [to_pynput(normalize(p)) for p in combo.split("+") if p.strip()]
-        for k in keys:
-            self.ctrl.press(k)
-        for k in reversed(keys):
-            self.ctrl.release(k)
+        pressed = []
+        try:
+            for k in keys:
+                self.ctrl.press(k)
+                pressed.append(k)
+        finally:  # 途中で失敗しても押しっぱなしを残さない
+            for k in reversed(pressed):
+                self.ctrl.release(k)
 
     def _run_system_action(self, action):
         if action == "@system_terminal":
@@ -326,7 +404,8 @@ class Engine:
             if terminal:
                 args = [terminal]
                 if command:
-                    args += [shell, "-NoExit", "-Command", command]
+                    # wt は ; を自分のコマンド区切りとして解釈するので \; にして渡す
+                    args += [shell, "-NoExit", "-Command", command.replace(";", "\\;")]
             else:
                 args = [shell]
                 if command:
@@ -363,6 +442,8 @@ class Engine:
         user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
         wanted_path = os.path.normcase(os.path.abspath(target)) if os.path.dirname(target) else None
         wanted_name = os.path.basename(target).casefold()
+        if not os.path.splitext(wanted_name)[1]:
+            wanted_name += ".exe"  # 「chrome」のような拡張子なしの指定
         found = []
         query_name = kernel32.QueryFullProcessImageNameW
         query_name.argtypes = [wintypes.HANDLE, wintypes.DWORD,
@@ -397,7 +478,11 @@ class Engine:
         hwnd = found[0]
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-        user32.SetForegroundWindow(hwnd)
+        if not user32.SetForegroundWindow(hwnd):
+            # 裏で動くアプリからの前面化はWindowsに断られることがある。Altを一度送ると通る
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.SetForegroundWindow(hwnd)
         return True
 
     def _do(self, act):
@@ -405,7 +490,7 @@ class Engine:
         if kind == "text":
             self.ctrl.type(val)
         elif kind == "wait":
-            time.sleep(float(val))
+            time.sleep(min(max(float(val), 0.0), 60.0))
         elif kind in ("key", "combo"):
             self.press_combo(val)
         elif kind == "func":
