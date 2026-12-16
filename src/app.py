@@ -871,6 +871,17 @@ class App(tk.Tk):
         if getattr(self, "tray", None):
             self.tray.update_menu()
 
+    def toggle_mic(self):
+        """トレイからマイクへのアクセスを切り替える(キー割り当ては engine 側がログを出す)"""
+        try:
+            muted = self.engine.toggle_mic_access()
+        except Exception as e:
+            self.log(f"[エラー] マイクへのアクセス: {e}")
+            return
+        self.log("マイクへのアクセス: " + ("OFF (マイク停止中)" if muted else "ON (マイク有効)"))
+        if getattr(self, "tray", None):
+            self.tray.update_menu()
+
     def call_ui(self, fn):
         """どのスレッドからでも呼べる。fn は画面のスレッドで実行される。"""
         self._ui_queue.put(fn)
@@ -912,6 +923,8 @@ class App(tk.Tk):
             pystray.MenuItem("設定を開く", lambda: self.call_ui(self.show), default=True),
             pystray.MenuItem("有効 (ON/OFF)", lambda: self.call_ui(self.toggle),
                              checked=lambda _: bool(self.engine.listener)),
+            pystray.MenuItem("マイクへのアクセス", lambda: self.toggle_mic(),
+                             checked=lambda _: not self.engine.is_mic_muted()),
             pystray.MenuItem("バージョン情報", lambda: self.call_ui(self.show_about)),
             pystray.MenuItem("終了", lambda: self.call_ui(self.quit_app)),
         )

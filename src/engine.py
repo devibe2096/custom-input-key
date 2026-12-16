@@ -361,6 +361,9 @@ class Engine:
     def _run_system_action(self, action):
         if action == "@system_terminal":
             self.open_terminal()
+        elif action == "@system_mic_mute":
+            muted = self.toggle_mic_access()
+            self.log("マイクへのアクセス: " + ("OFF (マイク停止中)" if muted else "ON (マイク有効)"))
         elif action == "@system_sleep":
             if IS_MAC:
                 subprocess.run(["pmset", "sleepnow"], check=True)
@@ -372,6 +375,66 @@ class Engine:
                 subprocess.run(["systemctl", "suspend"], check=True)
         else:
             raise ValueError(f"不明なシステム操作: {action}")
+
+    # ---------- マイクへのアクセス ----------
+    # Windows設定「プライバシーとセキュリティ > マイク > マイクへのアクセス」のスイッチ。
+    # この値が Deny の間、アプリはマイクを使えない(管理者権限不要・即時反映)。
+    MIC_CONSENT_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+
+    def toggle_mic_access(self):
+        """マイクへのアクセスを切り替え、切り替え後にマイクが使えない状態なら True を返す。"""
+        if IS_WIN:
+            muted = self._windows_mic_access()
+            return self._windows_mic_access(allow=muted)
+        if IS_MAC:
+            vol = int(self._osascript("input volume of (get volume settings)"))
+            if vol > 0:
+                self._mic_prev_volume = vol  # 解除時に元の入力音量へ戻す
+                self._osascript("set volume input volume 0")
+                return True
+            self._osascript(f"set volume input volume {getattr(self, '_mic_prev_volume', 100)}")
+            return False
+        if shutil.which("pactl"):
+            subprocess.run(["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"], check=True)
+            out = subprocess.run(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"],
+                                 capture_output=True, text=True, check=True).stdout
+            return "yes" in out
+        subprocess.run(["amixer", "set", "Capture", "toggle"], check=True)
+        out = subprocess.run(["amixer", "get", "Capture"], capture_output=True, text=True, check=True).stdout
+        return "[off]" in out
+
+    def is_mic_muted(self):
+        """マイクが使えない状態か(トレイのチェック表示用)。取得できないときは False。"""
+        try:
+            if IS_WIN:
+                return self._windows_mic_access()
+            if IS_MAC:
+                return int(self._osascript("input volume of (get volume settings)")) == 0
+            if shutil.which("pactl"):
+                out = subprocess.run(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"],
+                                     capture_output=True, text=True, check=True).stdout
+                return "yes" in out
+            out = subprocess.run(["amixer", "get", "Capture"], capture_output=True, text=True, check=True).stdout
+            return "[off]" in out
+        except Exception:
+            return False
+
+    def _windows_mic_access(self, allow=None):
+        """Windowsの「マイクへのアクセス」設定を読み書きする。
+        allow=None なら読み取り、True/False なら書き込み。マイクが使えない状態(Deny)なら True を返す。"""
+        import winreg
+        access = winreg.KEY_READ | (winreg.KEY_SET_VALUE if allow is not None else 0)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.MIC_CONSENT_KEY, 0, access) as key:
+            if allow is not None:
+                winreg.SetValueEx(key, "Value", 0, winreg.REG_SZ, "Allow" if allow else "Deny")
+                return not allow
+            value, _ = winreg.QueryValueEx(key, "Value")
+            return value != "Allow"
+
+    @staticmethod
+    def _osascript(script):
+        return subprocess.run(["osascript", "-e", script],
+                              capture_output=True, text=True, check=True).stdout.strip()
 
     def run_function(self, name):
         action = combo_for(name)

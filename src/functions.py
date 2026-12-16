@@ -34,6 +34,12 @@ FUNCTIONS = {
     "play_pause": ("再生/一時停止", "@media_play_pause", "@media_play_pause"),
     "next_track": ("次の曲", "@media_next", "@media_next"),
     "prev_track": ("前の曲", "@media_previous", "@media_previous"),
+    # Win+H は音声入力の開始/終了を切り替えるトグル。macOS の音声入力は
+    # ショートカットがユーザー設定(fn二度押し等)で固定のキー送信では再現できないため未対応。
+    "voice_input": ("音声入力のオン/オフ", "cmd+h", None),
+    # Windows設定「プライバシーとセキュリティ > マイク > マイクへのアクセス」のスイッチを切り替える。
+    # キー送信では再現できないためシステム操作。
+    "mic_mute": ("マイクへのアクセスのオン/オフ", "@system_mic_mute", "@system_mic_mute"),
 }
 
 
@@ -48,7 +54,7 @@ def combo_for(name):
 
 def is_system_action(combo):
     """キー入力ではなくOS操作として実行する機能か。"""
-    return combo in {"@system_sleep", "@system_terminal"}
+    return combo in {"@system_sleep", "@system_terminal", "@system_mic_mute"}
 
 
 def label(name):
