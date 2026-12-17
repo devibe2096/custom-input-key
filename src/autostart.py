@@ -5,9 +5,13 @@ from pathlib import Path
 
 NAME = "CustomInputKey"
 LAUNCHER = Path(__file__).resolve().parent.parent / "CustomInputKey.pyw"
+# make_runtime.py で作る起動用 exe（タスクマネージャーに「Custom Input Key」と出る）
+RUNTIME_EXE = LAUNCHER.parent / "runtime" / "CustomInputKey.exe"
 
 
 def _command():
+    if sys.platform == "win32" and RUNTIME_EXE.exists():
+        return f'"{RUNTIME_EXE}" "{LAUNCHER}"'
     exe = Path(sys.executable)
     pythonw = exe.with_name("pythonw.exe")  # 黒い画面を出さない
     return f'"{pythonw if pythonw.exists() else exe}" "{LAUNCHER}"'

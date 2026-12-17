@@ -7,3 +7,6 @@ crash.log
 
 # 外部アプリが書くログ
 TraceLog.txt
+
+# make_runtime.py が作る起動用 exe
+runtime/
